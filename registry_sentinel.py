@@ -101,7 +101,7 @@ from PyQt6.QtWidgets import (
 
 
 LOG_FILENAME = "sentinel.log"
-APP_VERSION = "1.7.0"
+APP_VERSION = "1.8.0"
 logger = logging.getLogger(__name__)
 _qt_logger = logging.getLogger("PyQt6")
 
@@ -400,6 +400,103 @@ def _expand_env_vars(text: str) -> str:
     return _ENV_VAR_PATTERN.sub(lambda match: os.environ.get(match.group(1), match.group(0)), text)
 
 
+def _current_user_sid() -> Optional[str]:
+    try:
+        advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.GetCurrentProcess.restype = ctypes.c_void_p
+        advapi32.OpenProcessToken.argtypes = [
+            ctypes.c_void_p, ctypes.c_uint32, ctypes.POINTER(ctypes.c_void_p)
+        ]
+        advapi32.OpenProcessToken.restype = ctypes.c_int
+        advapi32.GetTokenInformation.argtypes = [
+            ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32,
+            ctypes.POINTER(ctypes.c_uint32),
+        ]
+        advapi32.GetTokenInformation.restype = ctypes.c_int
+        advapi32.ConvertSidToStringSidW.argtypes = [
+            ctypes.c_void_p, ctypes.POINTER(ctypes.c_wchar_p)
+        ]
+        advapi32.ConvertSidToStringSidW.restype = ctypes.c_int
+        kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+        kernel32.LocalFree.restype = ctypes.c_void_p
+        kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+        kernel32.CloseHandle.restype = ctypes.c_int
+        token = ctypes.c_void_p()
+        if not advapi32.OpenProcessToken(
+            kernel32.GetCurrentProcess(), 0x0008, ctypes.byref(token)
+        ):
+            return None
+        try:
+            size = ctypes.c_uint32(0)
+            advapi32.GetTokenInformation(token, 1, None, 0, ctypes.byref(size))
+            if not size.value:
+                return None
+            buffer = ctypes.create_string_buffer(size.value)
+            if not advapi32.GetTokenInformation(
+                token, 1, buffer, size.value, ctypes.byref(size)
+            ):
+                return None
+            psid = ctypes.cast(buffer, ctypes.POINTER(ctypes.c_void_p)).contents.value
+            text = ctypes.c_wchar_p()
+            if not advapi32.ConvertSidToStringSidW(psid, ctypes.byref(text)):
+                return None
+            try:
+                return text.value
+            finally:
+                kernel32.LocalFree(ctypes.cast(text, ctypes.c_void_p))
+        finally:
+            kernel32.CloseHandle(token)
+    except (AttributeError, OSError, TypeError, ValueError):
+        return None
+
+
+def _current_user_sid_tail() -> Optional[str]:
+    sid = _current_user_sid()
+    if not sid:
+        return None
+    match = re.match(r"S-1-5-21-(.+)-[0-9]+$", sid, re.IGNORECASE)
+    return match.group(1) if match else None
+
+
+def _steam_folder() -> Optional[str]:
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Valve\Steam") as key:
+            value, _ = winreg.QueryValueEx(key, "SteamPath")
+    except OSError:
+        return None
+    text = value if isinstance(value, str) else ""
+    return text.replace("/", "\\") or None
+
+
+def _documents_folder() -> Optional[str]:
+    try:
+        buffer = ctypes.create_unicode_buffer(260)
+        if ctypes.windll.shell32.SHGetFolderPathW(None, 5, None, 0, buffer) == 0 and buffer.value:
+            return buffer.value
+        return str(Path.home() / "Documents")
+    except (AttributeError, OSError, RuntimeError):
+        return None
+
+
+_DYNAMIC_BATCH_VARIABLES: dict[str, Callable[[], Optional[str]]] = {
+    "abs_sid": _current_user_sid_tail,
+    "abs_steam": _steam_folder,
+    "abs_docs": _documents_folder,
+}
+_DYNAMIC_BATCH_CACHE: dict[str, Optional[str]] = {}
+
+
+def _dynamic_batch_variable(name: str) -> Optional[str]:
+    key = name.casefold()
+    provider = _DYNAMIC_BATCH_VARIABLES.get(key)
+    if provider is None:
+        return None
+    if key not in _DYNAMIC_BATCH_CACHE:
+        _DYNAMIC_BATCH_CACHE[key] = provider()
+    return _DYNAMIC_BATCH_CACHE[key]
+
+
 _BATCH_ARGUMENT = re.compile(r"\*|[0-9]|~[fdpnxsatz]*(?:\$[^%:]*:)?[0-9]", re.IGNORECASE)
 _BATCH_SUBSTRING = re.compile(r"~(-?[0-9]+)?(,(-?[0-9]+)?)?")
 
@@ -428,10 +525,26 @@ def _modify_batch_value(value: str, modifier: str) -> Optional[str]:
 
 def _batch_variable(name: str, variables: dict[str, Optional[str]]) -> Optional[str]:
     key = name.casefold()
-    return variables[key] if key in variables else os.environ.get(name)
+    if key in variables:
+        return variables[key]
+    value = _dynamic_batch_variable(name)
+    if value is not None:
+        return value
+    return os.environ.get(name)
 
 
 _SET_COMMAND = re.compile(r"set\s+(?!/)(.*)", re.IGNORECASE)
+_IF_EXIST_SET = re.compile(r"if\s+exist\s+(\"[^\"]+\"|\S+)\s+set\s+(.*)", re.IGNORECASE)
+_IF_NOT_DEFINED_SET = re.compile(r"if\s+not\s+defined\s+(\S+)\s+set\s+(.*)", re.IGNORECASE)
+
+
+def _store_batch_set(body: str, variables: dict[str, Optional[str]]) -> None:
+    if body.startswith('"'):
+        closing = body.rfind('"')
+        body = body[1:closing] if closing > 0 else body[1:]
+    name, equals, value = body.partition("=")
+    if equals and name:
+        variables[name.casefold()] = value or None
 
 
 def _batch_commands(line: str) -> list[str]:
@@ -462,15 +575,18 @@ def _batch_commands(line: str) -> list[str]:
 def _record_batch_sets(line: str, variables: dict[str, Optional[str]]) -> None:
     for command in _batch_commands(line):
         assignment = _SET_COMMAND.match(command)
-        if assignment is None:
+        if assignment is not None:
+            _store_batch_set(assignment.group(1), variables)
             continue
-        body = assignment.group(1)
-        if body.startswith('"'):
-            closing = body.rfind('"')
-            body = body[1:closing] if closing > 0 else body[1:]
-        name, equals, value = body.partition("=")
-        if equals and name:
-            variables[name.casefold()] = value or None
+        exists = _IF_EXIST_SET.match(command)
+        if exists is not None:
+            if os.path.exists(exists.group(1).strip('"')):
+                _store_batch_set(exists.group(2), variables)
+            continue
+        defined = _IF_NOT_DEFINED_SET.match(command)
+        if defined is not None:
+            if _batch_variable(defined.group(1).strip('"'), variables) is None:
+                _store_batch_set(defined.group(2), variables)
 
 
 def _expand_batch_percents(line: str, variables: dict[str, Optional[str]]) -> str:

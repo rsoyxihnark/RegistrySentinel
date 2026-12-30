@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.8.0
+
+- Registry Sentinel now resolves the current user SID, Steam folder and Documents folder used by the updated Absolutism Script.
+- A list line such as if exist ... set or if not defined ... set now assigns its variable when its condition is met.
+
 ## 1.7.0
 
 - Reset View is now greyed out while the window, columns, switches, filters and search are all at their defaults.

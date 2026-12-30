@@ -253,6 +253,91 @@ class RegNoneTest(unittest.TestCase):
         self.assertFalse(sentinel._compare_expected("0102", "0102ff", sentinel.ValueType.NONE))
 
 
+class DynamicVariableTest(unittest.TestCase):
+    VALUES = {
+        "abs_sid": lambda: "111-222-333",
+        "abs_steam": lambda: r"D:\Steam",
+        "abs_docs": lambda: r"C:\Users\Demo\Documents",
+    }
+
+    def setUp(self):
+        patcher = mock.patch.dict(sentinel._DYNAMIC_BATCH_VARIABLES, self.VALUES)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        sentinel._DYNAMIC_BATCH_CACHE.clear()
+        self.addCleanup(sentinel._DYNAMIC_BATCH_CACHE.clear)
+
+    def parse(self, *lines):
+        return sentinel.RegistryCommandParser()._parse_stream(lines).entries
+
+    def test_abs_sid_expands_in_a_key_path(self):
+        entry = self.parse(
+            r'reg add "HKLM\SOFTWARE\Demo\S-1-5-21-%ABS_SID%-1000" /v A /t REG_DWORD /d 1 /f'
+        )[0]
+        self.assertEqual(entry.path, r"SOFTWARE\Demo\S-1-5-21-111-222-333-1000")
+
+    def test_abs_steam_expands_in_a_value_name_and_replacement(self):
+        first, second = self.parse(
+            r'reg delete "HKCR\Local Settings\MuiCache" /v "%ABS_STEAM%\Steam.exe.FriendlyAppName" /f',
+            r'reg delete "HKCU\SOFTWARE\Demo\NonPackaged\%ABS_STEAM:\=#%#steamwebhelper.exe" /f',
+        )
+        self.assertEqual(first.value_name, r"D:\Steam\Steam.exe.FriendlyAppName")
+        self.assertEqual(second.path, r"SOFTWARE\Demo\NonPackaged\D:#Steam#steamwebhelper.exe")
+
+    def test_conditional_if_exist_sets_the_variable(self):
+        with mock.patch.object(sentinel.os.path, "exists", return_value=True):
+            entries = self.parse(
+                r'@if exist "D:\Clementine\Documents\" set "ABS_DOCS=D:\Clementine\Documents"',
+                r'reg add "HKLM\SOFTWARE\Demo" /v Docs /t REG_SZ /d "%ABS_DOCS%" /f',
+            )
+        self.assertEqual(entries[0].expected, r"D:\Clementine\Documents")
+
+    def test_conditional_if_exist_skips_the_set_when_folder_is_missing(self):
+        with mock.patch.object(sentinel.os.path, "exists", return_value=False):
+            entries = self.parse(
+                r'@if exist "D:\Clementine\Documents\" set "ABS_DOCS=D:\Clementine\Documents"',
+                r'reg add "HKLM\SOFTWARE\Demo" /v Docs /t REG_SZ /d "%ABS_DOCS%" /f',
+            )
+        self.assertEqual(entries[0].expected, r"C:\Users\Demo\Documents")
+
+    def test_conditional_if_not_defined_sets_the_fallback(self):
+        with mock.patch.dict(sentinel._DYNAMIC_BATCH_VARIABLES, {"abs_steam": lambda: None}):
+            entries = self.parse(
+                r'@if not defined ABS_STEAM set "ABS_STEAM=D:\Steam"',
+                r'reg delete "HKCR\Local Settings\MuiCache" /v "%ABS_STEAM%\Steam.exe" /f',
+            )
+        self.assertEqual(entries[0].value_name, r"D:\Steam\Steam.exe")
+
+    def test_conditional_if_not_defined_keeps_an_existing_value(self):
+        with mock.patch.dict(
+            sentinel._DYNAMIC_BATCH_VARIABLES, {"abs_steam": lambda: r"E:\Games\Steam"}
+        ):
+            entries = self.parse(
+                r'@if not defined ABS_STEAM set "ABS_STEAM=D:\Steam"',
+                r'reg delete "HKCR\Local Settings\MuiCache" /v "%ABS_STEAM%\Steam.exe" /f',
+            )
+        self.assertEqual(entries[0].value_name, r"E:\Games\Steam\Steam.exe")
+
+
+class SystemVariableTest(unittest.TestCase):
+    def test_current_user_sid_tail_strips_the_prefix_and_rid(self):
+        with mock.patch.object(
+            sentinel, "_current_user_sid", return_value="S-1-5-21-111-222-333-1004"
+        ):
+            self.assertEqual(sentinel._current_user_sid_tail(), "111-222-333")
+
+    def test_steam_folder_reads_and_normalizes_the_steam_path(self):
+        key = mock.MagicMock()
+        key.__enter__.return_value = key
+        with mock.patch.object(sentinel.winreg, "OpenKey", return_value=key), \
+                mock.patch.object(sentinel.winreg, "QueryValueEx", return_value=("D:/Steam", 1)):
+            self.assertEqual(sentinel._steam_folder(), r"D:\Steam")
+
+    def test_steam_folder_returns_none_when_the_key_is_missing(self):
+        with mock.patch.object(sentinel.winreg, "OpenKey", side_effect=FileNotFoundError):
+            self.assertIsNone(sentinel._steam_folder())
+
+
 class ListErrorTest(unittest.TestCase):
     def parse(self, *lines):
         return sentinel.RegistryCommandParser()._parse_stream(lines).entries
